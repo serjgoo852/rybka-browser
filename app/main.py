@@ -22,10 +22,10 @@ _lock = __import__("asyncio").Lock()
 
 
 async def authorize(authorization: str = Header(default="")):
-    if not APP_TOKEN:
-        raise HTTPException(status_code=503, detail="RYBKA_API_TOKEN is not configured")
+    if len(APP_TOKEN) < 32:
+        raise HTTPException(status_code=503, detail="RYBKA_API_TOKEN must contain at least 32 characters")
     supplied = authorization.removeprefix("Bearer ").strip()
-    if not hmac.compare_digest(supplied, APP_TOKEN):
+    if not hmac.compare_digest(supplied.encode("utf-8"), APP_TOKEN.encode("utf-8")):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
@@ -126,7 +126,7 @@ const $=id=>document.getElementById(id);let token="";let timer=null;
 function say(s){$("status").textContent=s}
 async function request(path,opts={}){const headers={...(opts.headers||{}),"Authorization":"Bearer "+token};if(opts.body)headers["Content-Type"]="application/json";const r=await fetch(path,{...opts,headers});if(!r.ok){let msg=r.status+" "+r.statusText;try{const j=await r.json();msg=j.detail||msg}catch{}throw new Error(msg)}return r.json()}
 async function shot(){try{const j=await request("/browser/screenshot");$("screen").src="data:"+j.mime_type+";base64,"+j.data_base64}catch(e){say("Ошибка снимка: "+e.message)}}
-async function connect(){token=$("token").value.trim();if(!token){say("Введите ключ доступа.");return}sessionStorage.setItem("rybka_token",token);try{const j=await request("/browser/start",{method:"POST"});say("Браузер запущен. Загружаю экран…");await shot();if(timer)clearInterval(timer);timer=setInterval(shot,2500)}catch(e){token="";say("Не удалось подключиться: "+e.message)}}
+async function connect(){token=$("token").value.trim();if(!token){say("Введите ключ доступа.");return}sessionStorage.setItem("rybka_token",token);try{const j=await request("/browser/start",{method:"POST"});say("Браузер запущен. Загружаю экран…");await shot();if(timer)clearInterval(timer);timer=setInterval(shot,2500)}catch(e){token="";sessionStorage.removeItem("rybka_token");say("Не удалось подключиться: "+e.message)}}
 $("connect").onclick=connect;
 const savedToken=sessionStorage.getItem("rybka_token");if(savedToken){$("token").value=savedToken;connect()}
 $("go").onclick=async()=>{try{const j=await request("/browser/navigate",{method:"POST",body:JSON.stringify({url:$("url").value.trim()})});say("Открыта страница: "+j.url+" — "+j.title);await shot()}catch(e){say("Ошибка перехода: "+e.message)}};
