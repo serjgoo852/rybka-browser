@@ -1,6 +1,8 @@
 import base64
 import hmac
 import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
@@ -12,13 +14,15 @@ from playwright.async_api import async_playwright, BrowserContext, Page
 
 APP_TOKEN = os.environ.get("RYBKA_API_TOKEN", "")
 PROFILE_DIR = Path(os.environ.get("RYBKA_PROFILE_DIR", "/data/chromium-profile"))
+BROWSER_CACHE = Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "/data/ms-playwright"))
 HEADLESS = os.environ.get("RYBKA_HEADLESS", "true").lower() == "true"
 
-app = FastAPI(title="Rybka Browser", version="0.2.0", docs_url=None, redoc_url=None)
+app = FastAPI(title="Rybka Browser", version="0.3.0", docs_url=None, redoc_url=None)
 _playwright = None
 _context: Optional[BrowserContext] = None
 _page: Optional[Page] = None
 _lock = __import__("asyncio").Lock()
+_browser_runtime_ready = False
 
 
 async def authorize(authorization: str = Header(default="")):
@@ -58,8 +62,27 @@ def _validate_url(url: str) -> str:
     return url
 
 
+def _install_browser_runtime():
+    """Install only Chromium's headless shell into the persistent /data volume."""
+    BROWSER_CACHE.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env["PLAYWRIGHT_BROWSERS_PATH"] = str(BROWSER_CACHE)
+    subprocess.run(
+        [sys.executable, "-m", "playwright", "install-deps", "chromium"],
+        check=True,
+        env=env,
+        timeout=900,
+    )
+    subprocess.run(
+        [sys.executable, "-m", "playwright", "install", "--only-shell", "chromium"],
+        check=True,
+        env=env,
+        timeout=900,
+    )
+
+
 async def _ensure_browser():
-    global _playwright, _context, _page
+    global _playwright, _context, _page, _browser_runtime_ready
     async with _lock:
         if _context is not None:
             try:
@@ -76,15 +99,22 @@ async def _ensure_browser():
                         pass
                     _playwright = None
         PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+        if not _browser_runtime_ready:
+            import asyncio
+            await asyncio.to_thread(_install_browser_runtime)
+            _browser_runtime_ready = True
         _playwright = await async_playwright().start()
-        _context = await _playwright.chromium.launch_persistent_context(
-            user_data_dir=str(PROFILE_DIR),
-            executable_path=os.environ.get("RYBKA_CHROMIUM_EXECUTABLE", "/usr/bin/chromium"),
-            headless=HEADLESS,
-            viewport={"width": 1440, "height": 1000},
-            accept_downloads=True,
-            args=["--no-sandbox", "--no-first-run", "--no-default-browser-check", "--disable-dev-shm-usage"],
-        )
+        launch_options = {
+            "user_data_dir": str(PROFILE_DIR),
+            "headless": HEADLESS,
+            "viewport": {"width": 1440, "height": 1000},
+            "accept_downloads": True,
+            "args": ["--no-sandbox", "--no-first-run", "--no-default-browser-check", "--disable-dev-shm-usage"],
+        }
+        custom_executable = os.environ.get("RYBKA_CHROMIUM_EXECUTABLE")
+        if custom_executable:
+            launch_options["executable_path"] = custom_executable
+        _context = await _playwright.chromium.launch_persistent_context(**launch_options)
         _page = _context.pages[0] if _context.pages else await _context.new_page()
 
 
