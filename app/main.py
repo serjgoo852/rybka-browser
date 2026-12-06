@@ -17,7 +17,7 @@ PROFILE_DIR = Path(os.environ.get("RYBKA_PROFILE_DIR", "/data/chromium-profile")
 BROWSER_CACHE = Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "/data/ms-playwright"))
 HEADLESS = os.environ.get("RYBKA_HEADLESS", "true").lower() == "true"
 
-app = FastAPI(title="Rybka Browser", version="0.3.0", docs_url=None, redoc_url=None)
+app = FastAPI(title="Rybka Browser", version="0.4.0", docs_url=None, redoc_url=None)
 _playwright = None
 _context: Optional[BrowserContext] = None
 _page: Optional[Page] = None
@@ -257,3 +257,125 @@ async def stop_browser():
         _page = None
         _playwright = None
     return {"running": False, "profile_preserved": True}
+
+
+# ChatGPT connection: Streamable HTTP MCP endpoint.
+# The same server token protects both the browser UI API and the MCP tools.
+from contextlib import asynccontextmanager
+from mcp.server import MCPServer
+from mcp.server.mcpserver import Image
+from mcp.server.transport_security import TransportSecuritySettings
+
+from app.mcp_auth import BearerTokenASGI
+
+mcp_server = MCPServer(
+    name="Rybka Browser",
+    instructions=(
+        "Control the user's already-running remote Chromium browser. "
+        "Use rybka_start_browser before other actions if status says it is stopped. "
+        "Navigate only to URLs needed for the user's task. Never ask for or reveal "
+        "passwords, API keys, cookies, or other secrets. Use screenshots and page "
+        "text to verify actions before reporting success."
+    ),
+)
+
+_ALLOWED_KEYS = {
+    "Enter", "Tab", "Escape", "Backspace", "Delete", "ArrowUp", "ArrowDown",
+    "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown", "Space",
+}
+
+
+@mcp_server.tool()
+async def rybka_browser_status() -> str:
+    """Return whether Chromium is running and the URL of its current page."""
+    return str({
+        "running": _context is not None and _page is not None and not _page.is_closed(),
+        "url": _page.url if _page is not None and not _page.is_closed() else None,
+        "persistent_profile": True,
+    })
+
+
+@mcp_server.tool()
+async def rybka_start_browser() -> str:
+    """Start or reconnect to the persistent remote Chromium browser."""
+    await _ensure_browser()
+    return str({"running": True, "url": _page.url, "persistent_profile": True})
+
+
+@mcp_server.tool()
+async def rybka_open_url(url: str) -> str:
+    """Open an HTTP or HTTPS URL in the remote Chromium browser."""
+    await _ensure_browser()
+    target = _validate_url(url)
+    await _page.goto(target, wait_until="domcontentloaded", timeout=60000)
+    return str({"url": _page.url, "title": await _page.title()})
+
+
+@mcp_server.tool()
+async def rybka_read_page() -> str:
+    """Read the current page URL, title, and visible body text."""
+    await _ensure_browser()
+    return str({
+        "url": _page.url,
+        "title": await _page.title(),
+        "text": (await _page.locator("body").inner_text())[:100000],
+    })
+
+
+@mcp_server.tool()
+async def rybka_click(x: int, y: int) -> str:
+    """Click a point on the current browser page using screenshot coordinates."""
+    if x < 0 or y < 0 or x > 5000 or y > 5000:
+        raise ValueError("Coordinates must be between 0 and 5000")
+    await _ensure_browser()
+    await _page.mouse.click(x, y)
+    return "Click sent."
+
+
+@mcp_server.tool()
+async def rybka_type_text(text: str) -> str:
+    """Type text into the currently focused browser element."""
+    if len(text) > 10000:
+        raise ValueError("Text must not exceed 10000 characters")
+    await _ensure_browser()
+    await _page.keyboard.type(text, delay=25)
+    return "Text entered."
+
+
+@mcp_server.tool()
+async def rybka_press_key(key: str) -> str:
+    """Press a supported keyboard key such as Enter, Tab, Escape, or Backspace."""
+    if key not in _ALLOWED_KEYS:
+        raise ValueError("Unsupported key")
+    await _ensure_browser()
+    await _page.keyboard.press(key)
+    return "Key pressed."
+
+
+@mcp_server.tool()
+async def rybka_screenshot() -> Image:
+    """Return a fresh screenshot of the current remote browser page."""
+    await _ensure_browser()
+    return Image(data=await _page.screenshot(type="png", full_page=False), format="png")
+
+
+_mcp_http_app = mcp_server.streamable_http_app(
+    stateless_http=True,
+    streamable_http_path="/",
+    transport_security=TransportSecuritySettings(
+        allowed_hosts=["rybka-browser.prod.page", "rybka-browser.prod.page:*"],
+    ),
+)
+app.mount("/mcp", BearerTokenASGI(_mcp_http_app, APP_TOKEN))
+
+_previous_lifespan = app.router.lifespan_context
+
+
+@asynccontextmanager
+async def _application_lifespan(application):
+    async with _previous_lifespan(application):
+        async with mcp_server.session_manager.run():
+            yield
+
+
+app.router.lifespan_context = _application_lifespan
