@@ -83,7 +83,7 @@ async def _ensure_browser():
             headless=HEADLESS,
             viewport={"width": 1440, "height": 1000},
             accept_downloads=True,
-            args=["--no-first-run", "--no-default-browser-check", "--disable-dev-shm-usage"],
+            args=["--no-sandbox", "--no-first-run", "--no-default-browser-check", "--disable-dev-shm-usage"],
         )
         _page = _context.pages[0] if _context.pages else await _context.new_page()
 
