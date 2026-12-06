@@ -2,16 +2,18 @@ FROM python:3.12-slim-bookworm
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Install only the system Chromium browser and its runtime dependencies.
-# The previous Playwright base image contained a 774 MB layer that Blitz's
-# registry rejected with HTTP 413.
+# Install Chromium and remove non-runtime payload in the same layer so the
+# compressed image blob stays below Blitz/Cloudflare's 100 MB upload limit.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
        chromium \
        ca-certificates \
        fonts-liberation \
        fonts-noto-color-emoji \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/locale/* \
+    && if [ -d /usr/lib/chromium/locales ]; then \
+         find /usr/lib/chromium/locales -mindepth 1 -maxdepth 1 ! -name 'en-US.pak' -exec rm -rf {} +; \
+       fi
 
 WORKDIR /app
 COPY requirements.txt .
