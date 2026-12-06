@@ -1,0 +1,17 @@
+services:
+  rybka:
+    build: .
+    container_name: rybka-browser
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      RYBKA_API_TOKEN: ${RYBKA_API_TOKEN:?Set RYBKA_API_TOKEN in .env}
+      RYBKA_PROFILE_DIR: /data/chromium-profile
+      RYBKA_HEADLESS: "true"
+    volumes:
+      - rybka-profile:/data
+    init: true
+
+volumes:
+  rybka-profile:
