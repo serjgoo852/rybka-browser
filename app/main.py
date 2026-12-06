@@ -79,6 +79,7 @@ async def _ensure_browser():
         _playwright = await async_playwright().start()
         _context = await _playwright.chromium.launch_persistent_context(
             user_data_dir=str(PROFILE_DIR),
+            executable_path=os.environ.get("RYBKA_CHROMIUM_EXECUTABLE", "/usr/bin/chromium"),
             headless=HEADLESS,
             viewport={"width": 1440, "height": 1000},
             accept_downloads=True,
