@@ -262,8 +262,7 @@ async def stop_browser():
 # ChatGPT connection: Streamable HTTP MCP endpoint.
 # The same server token protects both the browser UI API and the MCP tools.
 from contextlib import asynccontextmanager
-from mcp.server import MCPServer
-from mcp.server.mcpserver import Image
+from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 
 from app.mcp_auth import BearerTokenASGI
