@@ -28,28 +28,31 @@ jobs:
       - name: Build browser container
         run: docker build --tag rybka-browser:verify .
       - name: Verify compressed image and every layer are within 100 MiB
+        env:
+          IMAGE_TAR: ${{ runner.temp }}/rybka-image.tar
         run: |
-          docker save rybka-browser:verify --output "$RUNNER_TEMP/rybka-image.tar"
+          docker save rybka-browser:verify --output "$IMAGE_TAR"
           python - <<'PY'
-          import gzip
           import json
+          import os
           import tarfile
+          import zlib
 
           limit = 100 * 1024 * 1024
-          with tarfile.open("$RUNNER_TEMP/rybka-image.tar", "r") as image:
+          with tarfile.open(os.environ["IMAGE_TAR"], "r") as image:
               manifest = json.load(image.extractfile("manifest.json"))
               layers = manifest[0]["Layers"]
               total = 0
               for index, layer_name in enumerate(layers, 1):
                   source = image.extractfile(layer_name)
+                  compressor = zlib.compressobj(6, zlib.DEFLATED, 31)
                   size = 0
-                  with gzip.GzipFile(fileobj=source, mode="wb", compresslevel=6, mtime=0) as compressed:
-                      while True:
-                          chunk = source.read(1024 * 1024)
-                          if not chunk:
-                              break
-                          compressed.write(chunk)
-                          size += len(chunk)
+                  while True:
+                      chunk = source.read(1024 * 1024)
+                      if not chunk:
+                          break
+                      size += len(compressor.compress(chunk))
+                  size += len(compressor.flush())
                   total += size
                   print(f"Layer {index}: {size / 1024 / 1024:.2f} MiB compressed")
                   if size > limit:
