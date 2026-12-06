@@ -111,9 +111,9 @@ async def _ensure_browser():
             "accept_downloads": True,
             "args": ["--no-sandbox", "--no-first-run", "--no-default-browser-check", "--disable-dev-shm-usage"],
         }
-        custom_executable = os.environ.get("RYBKA_CHROMIUM_EXECUTABLE")
-        if custom_executable:
-            launch_options["executable_path"] = custom_executable
+        # Always use Playwright's managed Chromium binary from PLAYWRIGHT_BROWSERS_PATH.
+        # Do not accept an environment override: a secret or arbitrary string here
+        # can be mistaken for an executable path and prevent the browser from starting.
         _context = await _playwright.chromium.launch_persistent_context(**launch_options)
         _page = _context.pages[0] if _context.pages else await _context.new_page()
 
