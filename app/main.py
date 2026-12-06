@@ -7,8 +7,8 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 
-from fastapi import Depends, FastAPI, Header, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 from playwright.async_api import async_playwright, BrowserContext, Page
 
@@ -259,122 +259,96 @@ async def stop_browser():
     return {"running": False, "profile_preserved": True}
 
 
-# ChatGPT connection: Streamable HTTP MCP endpoint.
-# The same server token protects both the browser UI API and the MCP tools.
-from contextlib import asynccontextmanager
-from mcp.server.mcpserver import Image, MCPServer
-from mcp.server.transport_security import TransportSecuritySettings
+# ChatGPT connection: lightweight, stateless Streamable HTTP MCP endpoint.
+# It reuses the same bearer token and persistent Chromium session as the browser UI.
+import json
 
-from app.mcp_auth import BearerTokenASGI
+from app.mcp_protocol import MCPProtocol
 
-mcp_server = MCPServer(
-    name="Rybka Browser",
-    instructions=(
-        "Control the user's already-running remote Chromium browser. "
-        "Use rybka_start_browser before other actions if status says it is stopped. "
-        "Navigate only to URLs needed for the user's task. Never ask for or reveal "
-        "passwords, API keys, cookies, or other secrets. Use screenshots and page "
-        "text to verify actions before reporting success."
-    ),
-)
-
-_ALLOWED_KEYS = {
-    "Enter", "Tab", "Escape", "Backspace", "Delete", "ArrowUp", "ArrowDown",
-    "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown", "Space",
-}
+mcp_protocol = MCPProtocol("Rybka Browser", "0.4.0")
 
 
-@mcp_server.tool()
-async def rybka_browser_status() -> str:
-    """Return whether Chromium is running and the URL of its current page."""
-    return str({
-        "running": _context is not None and _page is not None and not _page.is_closed(),
-        "url": _page.url if _page is not None and not _page.is_closed() else None,
-        "persistent_profile": True,
-    })
+async def _dispatch_mcp_tool(name: str, arguments: dict):
+    if name == "rybka_browser_status":
+        return json.dumps({
+            "running": _context is not None and _page is not None and not _page.is_closed(),
+            "url": _page.url if _page is not None and not _page.is_closed() else None,
+            "persistent_profile": True,
+        }, ensure_ascii=False)
+
+    if name == "rybka_start_browser":
+        await _ensure_browser()
+        return json.dumps({"running": True, "url": _page.url, "persistent_profile": True}, ensure_ascii=False)
+
+    if name == "rybka_open_url":
+        target = _validate_url(str(arguments["url"]))
+        await _ensure_browser()
+        await _page.goto(target, wait_until="domcontentloaded", timeout=60000)
+        return json.dumps({"url": _page.url, "title": await _page.title()}, ensure_ascii=False)
+
+    if name == "rybka_read_page":
+        await _ensure_browser()
+        return json.dumps({
+            "url": _page.url,
+            "title": await _page.title(),
+            "text": (await _page.locator("body").inner_text())[:100000],
+        }, ensure_ascii=False)
+
+    if name == "rybka_click":
+        x, y = int(arguments["x"]), int(arguments["y"])
+        if not (0 <= x <= 5000 and 0 <= y <= 5000):
+            raise ValueError("Coordinates must be between 0 and 5000")
+        await _ensure_browser()
+        await _page.mouse.click(x, y)
+        return "Click sent."
+
+    if name == "rybka_type_text":
+        value = str(arguments["text"])
+        if len(value) > 10000:
+            raise ValueError("Text must not exceed 10000 characters")
+        await _ensure_browser()
+        await _page.keyboard.type(value, delay=25)
+        return "Text entered."
+
+    if name == "rybka_press_key":
+        key = str(arguments["key"])
+        allowed = {
+            "Enter", "Tab", "Escape", "Backspace", "Delete", "ArrowUp", "ArrowDown",
+            "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown", "Space",
+        }
+        if key not in allowed:
+            raise ValueError("Unsupported key")
+        await _ensure_browser()
+        await _page.keyboard.press(key)
+        return "Key pressed."
+
+    if name == "rybka_screenshot":
+        await _ensure_browser()
+        data = await _page.screenshot(type="png", full_page=False)
+        return {"type": "image", "data": base64.b64encode(data).decode("ascii"), "mimeType": "image/png"}
+
+    raise ValueError("Unknown tool")
 
 
-@mcp_server.tool()
-async def rybka_start_browser() -> str:
-    """Start or reconnect to the persistent remote Chromium browser."""
-    await _ensure_browser()
-    return str({"running": True, "url": _page.url, "persistent_profile": True})
+@app.post("/mcp/")
+async def mcp_endpoint(request: Request, _authorized=Depends(authorize)):
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    accept = request.headers.get("accept", "")
+    if content_type != "application/json":
+        return JSONResponse({"error": "Content-Type must be application/json"}, status_code=415)
+    if "application/json" not in accept and "text/event-stream" not in accept:
+        return JSONResponse({"error": "Accept must include application/json or text/event-stream"}, status_code=406)
+    try:
+        message = await request.json()
+    except Exception:
+        return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}, status_code=400)
+
+    response = await mcp_protocol.handle(message, _dispatch_mcp_tool)
+    if response is None:
+        return Response(status_code=202)
+    return JSONResponse(response, headers={"Cache-Control": "no-store"})
 
 
-@mcp_server.tool()
-async def rybka_open_url(url: str) -> str:
-    """Open an HTTP or HTTPS URL in the remote Chromium browser."""
-    await _ensure_browser()
-    target = _validate_url(url)
-    await _page.goto(target, wait_until="domcontentloaded", timeout=60000)
-    return str({"url": _page.url, "title": await _page.title()})
-
-
-@mcp_server.tool()
-async def rybka_read_page() -> str:
-    """Read the current page URL, title, and visible body text."""
-    await _ensure_browser()
-    return str({
-        "url": _page.url,
-        "title": await _page.title(),
-        "text": (await _page.locator("body").inner_text())[:100000],
-    })
-
-
-@mcp_server.tool()
-async def rybka_click(x: int, y: int) -> str:
-    """Click a point on the current browser page using screenshot coordinates."""
-    if x < 0 or y < 0 or x > 5000 or y > 5000:
-        raise ValueError("Coordinates must be between 0 and 5000")
-    await _ensure_browser()
-    await _page.mouse.click(x, y)
-    return "Click sent."
-
-
-@mcp_server.tool()
-async def rybka_type_text(text: str) -> str:
-    """Type text into the currently focused browser element."""
-    if len(text) > 10000:
-        raise ValueError("Text must not exceed 10000 characters")
-    await _ensure_browser()
-    await _page.keyboard.type(text, delay=25)
-    return "Text entered."
-
-
-@mcp_server.tool()
-async def rybka_press_key(key: str) -> str:
-    """Press a supported keyboard key such as Enter, Tab, Escape, or Backspace."""
-    if key not in _ALLOWED_KEYS:
-        raise ValueError("Unsupported key")
-    await _ensure_browser()
-    await _page.keyboard.press(key)
-    return "Key pressed."
-
-
-@mcp_server.tool()
-async def rybka_screenshot() -> Image:
-    """Return a fresh screenshot of the current remote browser page."""
-    await _ensure_browser()
-    return Image(data=await _page.screenshot(type="png", full_page=False), format="png")
-
-
-_mcp_http_app = mcp_server.streamable_http_app(
-    stateless_http=True,
-    streamable_http_path="/",
-    transport_security=TransportSecuritySettings(
-        allowed_hosts=["rybka-browser.prod.page", "rybka-browser.prod.page:*"],
-    ),
-)
-app.mount("/mcp", BearerTokenASGI(_mcp_http_app, APP_TOKEN))
-
-_previous_lifespan = app.router.lifespan_context
-
-
-@asynccontextmanager
-async def _application_lifespan(application):
-    async with _previous_lifespan(application):
-        async with mcp_server.session_manager.run():
-            yield
-
-
-app.router.lifespan_context = _application_lifespan
+@app.get("/mcp/")
+async def mcp_get_not_supported(_authorized=Depends(authorize)):
+    return Response(status_code=405, headers={"Allow": "POST"})
