@@ -27,7 +27,7 @@ jobs:
           python -c "from app.main import app; print(app.title, app.version)"
       - name: Build browser container
         run: docker build --tag rybka-browser:verify .
-      - name: Verify compressed image and every layer are within 100 MiB
+      - name: Verify compressed image and every layer are within 100 MB
         env:
           IMAGE_TAR: ${{ runner.temp }}/rybka-image.tar
         run: |
@@ -38,7 +38,7 @@ jobs:
           import tarfile
           import zlib
 
-          limit = 100 * 1024 * 1024
+          limit = 100_000_000
           with tarfile.open(os.environ["IMAGE_TAR"], "r") as image:
               manifest = json.load(image.extractfile("manifest.json"))
               layers = manifest[0]["Layers"]
@@ -54,10 +54,10 @@ jobs:
                       size += len(compressor.compress(chunk))
                   size += len(compressor.flush())
                   total += size
-                  print(f"Layer {index}: {size / 1024 / 1024:.2f} MiB compressed")
+                  print(f"Layer {index}: {size / 1_000_000:.2f} MB compressed")
                   if size > limit:
-                      raise SystemExit(f"FAIL: layer {index} exceeds 100 MiB")
-              print(f"Total compressed image layers: {total / 1024 / 1024:.2f} MiB")
+                      raise SystemExit(f"FAIL: layer {index} exceeds 100 MB")
+              print(f"Total compressed image layers: {total / 1_000_000:.2f} MB")
               if total > limit:
-                  raise SystemExit("FAIL: total compressed image exceeds 100 MiB")
+                  raise SystemExit("FAIL: total compressed image exceeds 100 MB")
           PY
